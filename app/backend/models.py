@@ -10,14 +10,20 @@ model (and a bill) that is not on this list.
 The 5.6 models reject function tools on Chat Completions unless
 reasoning_effort is "none", so every entry carries it. All three still return
 plain string content, which run_llm and server.py assume.
+
+A deployment can offer fewer of them: STRUDEL_MODELS=gpt-5.6-luna,gpt-5.6-terra
+keeps Sol, the most expensive, out of a public picker. It is read from the
+shell environment at import, before backend.core loads .env.
 """
 
+import os
 from typing import Any, Dict, List, Optional
 
-DEFAULT_MODEL = "gpt-5.6-luna"
+PREFERRED_DEFAULT = "gpt-5.6-luna"
 
-# Order is the order shown in the picker: cheapest first.
-MODELS: Dict[str, Dict[str, Any]] = {
+# Every model this app knows how to call. Order is the order shown in the
+# picker: cheapest first.
+CATALOGUE: Dict[str, Dict[str, Any]] = {
     "gpt-5.6-luna": {
         "label": "GPT-5.6 Luna",
         "note": "fastest and cheapest",
@@ -34,6 +40,29 @@ MODELS: Dict[str, Dict[str, Any]] = {
         "kwargs": {"reasoning_effort": "none"},
     },
 }
+
+
+def restrict(catalogue: Dict[str, Dict[str, Any]], spec: str) -> Dict[str, Dict[str, Any]]:
+    """The catalogue cut down to the comma-separated ids in `spec` (all when empty).
+
+    An id the catalogue doesn't know raises ValueError, so a typo in the
+    deployment's config stops the server at startup, not silently.
+    """
+    wanted = [part.strip() for part in spec.split(",") if part.strip()]
+    if not wanted:
+        return dict(catalogue)
+    unknown = [model_id for model_id in wanted if model_id not in catalogue]
+    if unknown:
+        raise ValueError(
+            f"STRUDEL_MODELS names unknown models: {', '.join(unknown)}. "
+            f"Known: {', '.join(catalogue)}."
+        )
+    return {model_id: entry for model_id, entry in catalogue.items() if model_id in wanted}
+
+
+# What this deployment offers, and so what the server accepts.
+MODELS = restrict(CATALOGUE, os.environ.get("STRUDEL_MODELS", ""))
+DEFAULT_MODEL = PREFERRED_DEFAULT if PREFERRED_DEFAULT in MODELS else next(iter(MODELS))
 
 
 def resolve(model_id: Optional[str]) -> str:

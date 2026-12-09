@@ -38,6 +38,11 @@ from logger import log_warning
 # Nyquist, and halving the rate roughly halves the analysis time.
 ANALYSIS_SR = 22_050
 
+# The browser stops recording at 30 s. The upload cap limits bytes, not
+# duration, and compressed silence is tiny (30 minutes of FLAC is under 100
+# KB), so without this an 8 MB upload could decode to days of audio.
+MAX_AUDIO_SEC = 60
+
 # Hop of 256 at 22.05k is ~11.6 ms per frame. Fine enough to place a note
 # onset inside a 16th note at any sane tempo.
 HOP = 256
@@ -127,7 +132,22 @@ def load_audio(data: bytes) -> Tuple[np.ndarray, int]:
     container, which is what Safari's MediaRecorder produces. The browser side
     therefore decodes with Web Audio and uploads WAV; this raises a readable
     error rather than a libsndfile stack trace if something else arrives.
+
+    The duration is read from the header before anything is decoded.
     """
+    try:
+        info = sf.info(io.BytesIO(data))
+    except Exception as exc:  # noqa: BLE001 - the cause is in the message
+        raise TranscriptionError(
+            "Couldn't decode that audio. The app should upload WAV; "
+            f"the decoder said: {exc}"
+        ) from exc
+    if info.duration > MAX_AUDIO_SEC:
+        raise TranscriptionError(
+            f"That recording is {info.duration:.0f} seconds long. "
+            f"Keep it under {MAX_AUDIO_SEC} seconds."
+        )
+
     try:
         samples, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
     except Exception as exc:  # noqa: BLE001 - the cause is in the message

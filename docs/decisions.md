@@ -5,6 +5,43 @@ that had real alternatives; skip routine work. Entries marked "(inferred — con
 reconstructed from code, comments and commit messages rather than a recorded decision — verify or
 delete them.
 
+## 2026-12-09 — Rate limit in the process, with no new dependency
+
+`/api/chat` and `/api/hum` share a per-IP sliding window (`STRUDEL_RATE_LIMIT`, default 30 per 10
+minutes) implemented in `server.py`. The alternatives were `slowapi` (a new dependency, plus Redis
+for shared state) or leaving it to a proxy that doesn't exist yet. With no host chosen, an
+in-process limiter is the only one that protects the OpenAI bill today. Known limits: each worker
+counts separately, and behind a proxy it needs `--proxy-headers` or everyone shares one budget. The
+30/600 default is a guess, not measured against real use.
+
+Revisit when the app is deployed behind a proxy that can rate limit itself, when it runs more than
+one worker, or when real usage shows the default is too tight or too loose.
+
+## 2026-12-09 — Sandbox: scrubbed env, heap cap, and a separate module
+
+Model-written code could read `process.env`, which Node's `--permission` does not gate, and the
+server's environment holds the API keys after `load_dotenv()`. Verified: a pattern returned a
+canary secret inside its INVALID error text. The child now gets `PATH` only. Also added:
+`--max-old-space-size=256`, a 64 KB cap on its output, and at most 4 concurrent validations. The
+runner moved to `backend/sandbox.py` so it can be tested without loading `core`. The heap flag does
+not bound typed arrays (one test reached 3.3 GB RSS), so the hard memory cap is left to the
+deployment's container limit rather than OS rlimits, which V8's large virtual reservations make
+unreliable.
+
+Revisit with any Node upgrade (re-run `tests/test_sandbox.py` and the escape checks), or if a warm
+long-lived sandbox (backlog item 10) replaces the per-call process.
+
+## 2026-12-09 — Unrecognised errors are generic unless debugging
+
+`_explain` used to return `ExceptionType: message` for anything unmapped, so internal details (URLs,
+paths, request ids) reached any visitor. Now unmapped errors get a generic sentence unless
+`STRUDEL_DEBUG` is set, and the `[request]` log line plus the traceback carry the details. Mapped
+cases (API key, Pinecone, quota, rate limit, plus the new step-limit and timeout cases) still say
+what to do.
+
+Revisit if operators find the generic text slows diagnosis enough that a request id shown to the
+user, matched in the log, would be worth adding.
+
 ## 2026-10-15 — Don't cache the agent; make a failed ingestion batch exit 1
 
 Two small calls made together. The agent is still rebuilt on every request: `create_agent` measured

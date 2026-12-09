@@ -6,9 +6,7 @@ for it.
 
 ## Prerequisites (once, per environment)
 
-1. `.env` with `OPENAI_API_KEY` and `PINECONE_API_KEY` (see `.env.example` — but its comments are
-   stale, see `docs/architecture.md`'s "known rough edges"; `PINECONE_API_KEY` is required, not
-   optional).
+1. `.env` with `OPENAI_API_KEY` and `PINECONE_API_KEY`, both required (copy `.env.example`).
 2. A Pinecone index named `strudel-doc-index`, dimension 1536 (matching `text-embedding-3-small`),
    created **before** the first run. TODO: the exact console/CLI steps aren't recorded anywhere in
    this repo, and nothing in the code creates the index — `PineconeVectorStore(...)` in both
@@ -23,18 +21,42 @@ for it.
 ## Start
 
 ```bash
-python app/server.py            # binds 127.0.0.1:$PORT (default 8000)
+python app/server.py            # binds $HOST:$PORT (default 127.0.0.1:8000)
 ```
 
-That entry point cannot bind non-locally — there's no `--host` flag. For another machine
-on the network, run uvicorn directly instead:
+For workers or a reverse proxy, run uvicorn directly instead:
 
 ```bash
 uvicorn server:app --app-dir app --host 0.0.0.0 --port 8000
 ```
 
-Add `STRUDEL_DEBUG=1` in front of either command to also return tracebacks to the browser; leave it
-off unless you're the one debugging.
+Add `STRUDEL_DEBUG=1` in front of either command to also return tracebacks and raw error text to the
+browser. Leave it off anywhere a stranger can reach the page.
+
+### Settings read from the shell
+
+These are read before `.env` loads, so they must be set in the shell or the host's environment.
+`.env` values for them are ignored.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Where `python app/server.py` listens |
+| `STRUDEL_DEBUG` | off | Tracebacks and raw error text in the browser |
+| `STRUDEL_RATE_LIMIT` | `30/600` | Chat + hum requests per client IP per window (seconds); `0` turns it off |
+| `STRUDEL_MODELS` | all three | Comma-separated subset offered in the picker, e.g. drop `gpt-5.6-sol` publicly. An unknown id stops startup |
+
+### Health checks
+
+- `GET /healthz`: 200 whenever the process serves. Use it for liveness.
+- `GET /readyz`: 503 `"loading"` while `backend.core` builds BM25 and opens Pinecone, 503
+  `"failed to load; see the server log"` if that failed, then 200 with `"validator": true|false`
+  (whether the Node sandbox is usable). Use it for readiness. It never triggers the load itself.
+
+### Logs
+
+Each model request prints one line, with no question text:
+`[request] /api/chat status=200 model=gpt-5.6-luna ms=9431 chars=42 history=4 tools=retrieve_context:2,validate_pattern:1`.
+Failures add `error=<ExceptionType>`, and the traceback follows on stderr.
 
 There's no auto-reload. A Python change needs the process restarted; a change under `app/web/` only
 needs a browser reload.
@@ -56,6 +78,19 @@ at minimum:
 - resolve the AGPL question the README's License note raises: `sandbox/` runs Strudel server-side as
   part of a networked service, not just loaded from a CDN into a visitor's browser, which the README
   says needs a lawyer, not a guess.
+
+Whatever the host, these are already decided by the code and need the deployment to match:
+
+- **Give the process a memory limit** (container or cgroup). The Node sandbox caps the JS heap at
+  256 MB, but typed arrays are allocated outside it, so a pattern can still grow a validation to
+  several GB. Only the OS can stop that.
+- **Behind a reverse proxy, run uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy ip>`**,
+  or the rate limiter sees every visitor as the proxy and they all share one budget.
+- **Cap request bodies at the proxy** (about 9 MB covers a hum upload). The server refuses an
+  oversized `Content-Length`, but a chunked body without one is only stopped by the proxy.
+- **One worker, or accept a looser limit.** The rate limit is counted per process, so N workers
+  allow N times `STRUDEL_RATE_LIMIT`.
+- Consider `STRUDEL_MODELS=gpt-5.6-luna,gpt-5.6-terra` so visitors can't run up Sol.
 
 ## Rollback
 
@@ -109,26 +144,34 @@ Roughly in order of how often each one turns out to be the cause:
 
 1. **Nothing answers at `:8000` (or `$PORT`).** The process isn't running, or died at startup. Check
    the terminal it was started in — `_prewarm()` logs `[server] retriever not ready: ...` there if
-   the retriever failed to build, but the page itself still serves in that case. A process that
-   isn't running at all is a different problem from a page that loads but can't answer (next).
+   the retriever failed to build, but the page itself still serves in that case, and `/readyz`
+   answers 503 "failed to load". A process that isn't running at all is a different problem from a
+   page that loads but can't answer (next). An invalid `STRUDEL_RATE_LIMIT` or `STRUDEL_MODELS`
+   stops the process at startup with a `ValueError` naming the variable.
 2. **The page loads but every question errors.** Read the error text the UI shows —
    `_explain()` in `server.py` already maps the common cases to a plain sentence:
    - *"No valid OpenAI API key"* → `OPENAI_API_KEY` missing or invalid in `.env`. Restart the server
      after fixing it — `.env` is only read once, at the lazy `core.py` import.
    - *"Couldn't reach the Pinecone index"* → check `PINECONE_API_KEY`, and whether
      `strudel-doc-index` actually exists and has vectors in it (run ingestion if it's empty).
-   - *"rate limiting"* → wait and ask again; retries with backoff aren't implemented yet
-     (`docs/next-steps.html` item 11).
-   - Anything else comes back as `ExceptionType: message` verbatim — that's not a mapped case yet.
-     Consider adding one to `_explain()` if it recurs (see CLAUDE.md's "fix with ground truth, not
-     prompt rules" rule — the equivalent here is: fix with a better error mapping, not a workaround).
+   - *"The model API is rate limiting"* → OpenAI's limit, after 5 retries with backoff. Wait.
+   - *"Too many requests. Try again in N seconds."* → this server's own limit
+     (`STRUDEL_RATE_LIMIT`). If every visitor hits it at once, the proxy is hiding client IPs; see
+     Deploy.
+   - *"took too many steps"* → the agent hit `AGENT_MAX_STEPS` without converging. One-off is fine;
+     if it recurs on ordinary questions, look at what the validator keeps reporting.
+   - *"took too long"* → a model call exceeded `MODEL_TIMEOUT_SEC` (60 s).
+   - *"Something went wrong on the server"* → not a mapped case. The `[request]` log line names the
+     exception type and the traceback follows it. Consider adding a case to `_explain()` if it recurs
+     (see CLAUDE.md's "fix with ground truth, not prompt rules" rule — the equivalent here is: fix
+     with a better error mapping, not a workaround).
 3. **Need the full traceback.** Restart with `STRUDEL_DEBUG=1` (see Start) to also get it in the
    browser. The terminal always has it via `traceback.print_exc()` regardless of debug mode or
    uvicorn's own log configuration.
 4. **Answers work but patterns come back "unverified".** The Node sandbox is unavailable — either
    `node` isn't on `PATH`, or `sandbox/node_modules` doesn't exist (`cd sandbox && npm install`).
-   This degrades silently: no error, no server-side log line, just an agent that says so in its
-   answer text.
+   Startup logs a "Pattern validator disabled" warning and `/readyz` reports `"validator": false`;
+   requests themselves don't error.
 5. **Retrieval seems to ignore exact function names.** `data/chunks.json` is probably missing
    (gitignored, not restored by the conda env) — BM25 silently falls back to vector-only. Restore the
    file or re-run ingestion.
@@ -140,11 +183,12 @@ Roughly in order of how often each one turns out to be the cause:
 ## Tests
 
 ```bash
-pytest              # ~5s, no network or API keys needed, 62 tests
+pytest              # ~6s, no network or API keys needed
 ```
 
-This only exercises `app/backend/melody.py` against synthesized hums. It proves nothing about the
-agent, retrieval, the server, the frontend, or the sandbox — those need a manual run with real API
-keys. A test failing on an otherwise-unrelated change usually means a shared constant moved
+This covers `app/backend/melody.py` against synthesized hums, the HTTP layer in `server.py` with
+the model stubbed (`tests/test_server.py`), and the Node sandbox's isolation and report
+(`tests/test_sandbox.py`, skipped when the sandbox isn't installed). It proves nothing about the
+agent loop, retrieval or the frontend — those need a manual run with real API keys. A test failing on an otherwise-unrelated change usually means a shared constant moved
 (`STEPS_PER_BEAT`, `BPM_MIN`/`BPM_MAX`, `DIP_PROMINENCE`, ...) — see the test files' own docstrings
 and `docs/humming.md` for what each threshold was measured against before changing it.

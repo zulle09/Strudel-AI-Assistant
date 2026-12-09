@@ -547,8 +547,46 @@ modelSelect.addEventListener("change", () => {
 loadModels();
 let inFlight = false;
 
+/* One request at a time, whichever button started it. A hum is busy from the
+   moment recording starts until its answer lands, and the Ask button being
+   disabled isn't enough: Enter submits through requestSubmit(), and the
+   starter chips call ask() directly. */
+function isBusy() {
+  return inFlight || recBtn.dataset.state !== "idle";
+}
+
+// The server keeps no more than this many prior turns, so sending more only
+// costs upload time.
+const HISTORY_TURNS_SENT = 20;
+
+// Past this the answer isn't coming. The server keeps working on it, but the
+// person gets their composer back instead of a bar that never ends.
+const REQUEST_TIMEOUT_MS = 120000;
+
+async function postWithTimeout(url, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function failureMessage(res, data) {
+  if (data && data.error) return data.error;
+  return `Something went wrong on the server (status ${res.status}). Try again in a moment.`;
+}
+
+function networkMessage(err, what) {
+  if (err && err.name === "AbortError") {
+    return "That took too long and was cancelled. Try again, or ask for something smaller.";
+  }
+  return `Couldn't ${what}. Check your connection and try again.`;
+}
+
 async function ask(text) {
-  if (inFlight || !text.trim()) return;
+  if (isBusy() || !text.trim()) return;
   inFlight = true;
   pending = true;
   refreshLed();
@@ -563,19 +601,16 @@ async function ask(text) {
   const thinking = addThinking();
 
   try {
-    const res = await fetch("/api/chat", {
+    const res = await postWithTimeout("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, history, model }),
+      body: JSON.stringify({ message: text, history: history.slice(-HISTORY_TURNS_SENT), model }),
     });
     const data = await res.json().catch(() => ({}));
     thinking.remove();
 
     if (!res.ok || data.error) {
-      addError(
-        data.error || `The server returned ${res.status}. Check the terminal running the app.`,
-        data.trace
-      );
+      addError(failureMessage(res, data), data.trace);
     } else {
       addAnswer(data.answer_html, data.sources, data.answer_md);
       history.push({ role: "user", content: text });
@@ -583,7 +618,7 @@ async function ask(text) {
     }
   } catch (err) {
     thinking.remove();
-    addError("Couldn't reach the server. Is it still running in your terminal?");
+    addError(networkMessage(err, "reach the server"));
     console.error(err);
   } finally {
     inFlight = false;
@@ -596,7 +631,8 @@ async function ask(text) {
 composer.addEventListener("submit", (ev) => {
   ev.preventDefault();
   const text = input.value.trim();
-  if (!text) return;
+  // Busy: leave the text where it is, so it can be sent once the answer lands.
+  if (!text || isBusy()) return;
   input.value = "";
   autoGrow();
   ask(text);
@@ -1038,12 +1074,12 @@ async function handleRecordingStopped() {
     body.append("audio", wav, "hum.wav");
     if (model) body.append("model", model);
 
-    const res = await fetch("/api/hum", { method: "POST", body });
+    const res = await postWithTimeout("/api/hum", { method: "POST", body });
     const data = await res.json().catch(() => ({}));
     thinking.remove();
 
     if (!res.ok || data.error) {
-      addError(data.error || `The server returned ${res.status}.`, data.trace);
+      addError(failureMessage(res, data), data.trace);
     } else {
       addHumAnswer(data, wav);
       // Only the model's own reply joins the history. The transcription is a
@@ -1054,7 +1090,7 @@ async function handleRecordingStopped() {
     }
   } catch (err) {
     thinking.remove();
-    addError("Couldn't send the recording. Is the server still running?");
+    addError(networkMessage(err, "send the recording"));
     console.error(err);
   } finally {
     setRecState("idle", "Hum");

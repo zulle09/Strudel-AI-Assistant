@@ -64,8 +64,14 @@ Step by step:
 4. **Retrieval is hybrid** (see below).
 5. **The agent loops** — tool call, observation, maybe another tool call — until
    it produces a plain text answer. That is the last message in the transcript.
+   The loop is capped at `AGENT_MAX_STEPS` (25 graph steps, about 12 model
+   calls), and each model call at `MODEL_TIMEOUT_SEC` (60 s). LangGraph's own
+   default cap is about 10,000 steps, so without this a loop that never
+   converges keeps calling the paid model. Hitting the cap raises
+   `GraphRecursionError`, which `_explain` turns into "took too many steps".
 6. **`run_llm` walks the whole transcript** collecting retrieved documents from
-   every `ToolMessage`, and returns `{answer, context}`.
+   every `ToolMessage`, and returns `{answer, context, tool_calls}`. The
+   per-tool counts only feed the server's request log.
 7. **`server.py` renders the markdown to HTML** and de-duplicates the sources.
 8. **The browser decorates the HTML**: every fenced code block becomes a
    playable pattern module.
@@ -88,7 +94,12 @@ visibly running out of road. Every failure mode we found had to be anticipated
 and written down, and the model still produced new ones. A tool that runs the
 code does not need to anticipate anything.
 
-Two properties of the sandbox are load-bearing and easy to break:
+The runner lives in `app/backend/sandbox.py` (`run_pattern`). `core.py` only
+wraps it as the `validate_pattern` tool, whose docstring the model reads.
+`sandbox.py` has no heavy imports, so `tests/test_sandbox.py` exercises it
+without loading `core`.
+
+These properties of the sandbox are load-bearing and easy to break:
 
 - **It never plays audio.** Patterns are *queried*, which is Strudel's own way
   of asking what events fall between two cycles. That is pure computation, so
@@ -97,8 +108,21 @@ Two properties of the sandbox are load-bearing and easy to break:
   without `--permission`, evaluated code wrote to `/tmp` and opened sockets
   successfully. With `--permission --allow-fs-read=sandbox/`, filesystem
   writes, network and subprocesses are all denied while ordinary patterns
-  still evaluate. The code being run is model output, so those flags in
-  `SANDBOX_FLAGS` are a security control, not a tidiness preference.
+  still evaluate. The code being run is model output, and a user can steer
+  the model, so those flags in `SANDBOX_FLAGS` are a security control, not a
+  tidiness preference.
+- **It gets a scrubbed environment.** Node's permission model does not gate
+  `process.env`, and `load_dotenv()` has already put the API keys into the
+  server's environment. Before 2026-12-09 the child inherited it, and
+  `s('bd').fast(JSON.parse(process.env.OPENAI_API_KEY))` put the key into an
+  error message the agent could repeat. `sandbox_env()` now passes `PATH` and
+  nothing else, and a test checks that a canary variable is unreadable.
+- **Its memory and output are capped, partly.** `--max-old-space-size=256`
+  stops a pattern that fills the JS heap ("used too much memory"), but typed
+  arrays are allocated outside that heap. One validation reached 3.3 GB RSS
+  that way, so the hard cap has to come from the deployment's container memory
+  limit. `validate.mjs` drops stdout/stderr past 64 KB, because the server holds
+  all of it in memory. At most `MAX_CONCURRENT` (4) validations run at once.
 
 Sound names are the one thing a query cannot check, because they resolve when
 audio plays rather than when the pattern is queried. The sandbox therefore
@@ -139,7 +163,7 @@ since those are known not to be loaded.
   `sandbox/node_modules` is missing, `core.py` prints a "Pattern validator
   disabled" warning when it loads, and the tool returns a sentence telling the
   agent to answer unverified. Chat still works; the answer says its pattern is
-  unverified.
+  unverified. `GET /readyz` reports `"validator": false` in that state.
 - **Every call is a cold start.** Each validation spawns Node and re-imports
   Strudel, and a correction loop pays that cost on every attempt.
   `SANDBOX_TIMEOUT_SEC` (20 s) exists to stop infinite loops, not slow patterns.
@@ -335,12 +359,33 @@ The first Play then fetches `github:tidalcycles/dirt-samples` inside
   "sources":     ["https://…"] // de-duplicated, first-seen order
 }
 
-// 4xx / 5xx   (400 for an empty message or a model id not on the list)
+// 4xx / 5xx
+// 400  empty message, message over 4,000 characters, or a model id not on the list
+// 413  Content-Length over 1 MB (refused before the body is read)
+// 429  over STRUDEL_RATE_LIMIT for this client IP; carries Retry-After
+// 500  the model call failed; unrecognised errors get a generic sentence unless
+//      STRUDEL_DEBUG is set, which also adds "trace"
 { "error": "a sentence saying what to fix" }
 ```
 
+The server keeps only the last 20 history turns, each cut to 8,000 characters,
+and the client sends no more than 20. Both caps exist because everything sent is
+billed as prompt tokens.
+
 **`GET /api/models`** returns `{ "default": "gpt-5.6-luna", "models": [{ id, label, note }] }`. The list
-is the allowlist in `app/backend/models.py`, which is also what the dropdown shows.
+is the allowlist in `app/backend/models.py`, which is also what the dropdown shows. `STRUDEL_MODELS`
+can narrow it per deployment, and the default falls back to the first listed model if Luna is
+excluded.
+
+**`GET /healthz`** always returns `{"status": "ok"}` while the process serves. **`GET /readyz`**
+returns 503 `{"ready": false, "reason": "loading" | "failed to load; see the server log"}` until
+`backend.core` has loaded, then `{"ready": true, "validator": <sandbox available>}`. Neither one
+triggers the heavy import.
+
+Every response carries `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options: DENY` and a
+`Permissions-Policy` that allows the microphone only on this origin. There is no CSP yet: Strudel
+evaluates code with `eval` and loads samples and fonts from several hosts, so a policy needs its own
+testing pass.
 
 The client stores `answer_md` (not the HTML) in its history, so the next turn
 sends the model the same text it produced.
@@ -362,6 +407,9 @@ optional `model` field with the same meaning as in chat
 // there is no "repaired", and "warning" carries _explain(exc)
 
 // 400 empty upload · 413 over 8 MB · 422 TranscriptionError (message is for the user)
+// 422 also for audio longer than MAX_AUDIO_SEC (60 s), read from the header before
+//     decoding: 30 minutes of compressed silence is under 100 KB, well inside 8 MB
+// 429 over STRUDEL_RATE_LIMIT (shared with /api/chat)
 // 500 any other analysis failure, plus "trace" when STRUDEL_DEBUG is set
 ```
 
@@ -411,14 +459,20 @@ loads instantly and a missing API key surfaces as a readable message in the chat
 instead of a stack trace at boot.
 
 **`.env` is loaded late, and by `core.py`.** `server.py` never calls
-`load_dotenv()`. It reads `STRUDEL_DEBUG` and `PORT`
-at import, before the lazy import of `core.py` loads `.env`. Set those two in
-the shell, because `.env` values for them are silently ignored. API keys and
-`LANGSMITH_*` do work from `.env`, since they are read after it loads.
+`load_dotenv()`. It reads `STRUDEL_DEBUG`, `STRUDEL_RATE_LIMIT`, `HOST` and `PORT`
+at import, and `models.py` reads `STRUDEL_MODELS`, all before the lazy import of
+`core.py` loads `.env`. Set them in the shell, because `.env` values for them are
+silently ignored. API keys and `LANGSMITH_*` do work from `.env`, since they are
+read after it loads.
 
-**`python app/server.py` binds `127.0.0.1` and takes no flags.** To reach the
-server from another machine, run uvicorn directly with `--host 0.0.0.0` (see
+**`python app/server.py` binds `$HOST`, default `127.0.0.1`.** It takes no flags.
+For anything more (workers, `--proxy-headers`), run uvicorn directly (see
 [runbook.md](runbook.md)).
+
+**The rate limiter counts per process and per IP.** Each uvicorn worker keeps its
+own count, and behind a reverse proxy every request has the proxy's address
+unless uvicorn runs with `--proxy-headers --forwarded-allow-ips=<proxy>`.
+Without that, every visitor shares one budget.
 
 **A fresh agent is built per request, and that is fine.** `run_llm` calls
 `create_agent(...)` on every call. Measured on 2026-10-15 it takes about 1.2 ms
@@ -441,6 +495,3 @@ Docs and config that disagree with the code:
 - `data/chunks.json` is gitignored. The README says the repo ships with it, and
   extending.md (and the traps above) say to commit it. A fresh clone has no dump,
   so retrieval quietly falls back to vector-only.
-- `.env.example` describes an `OPENAI_CHAT_MODEL` variable and a `search_web`
-  tool, and neither exists: the model is chosen in the UI from `backend/models.py`. It also marks
-  `PINECONE_API_KEY` optional, but the app needs it.

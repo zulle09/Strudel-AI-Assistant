@@ -1,7 +1,5 @@
 import json
 import os
-import shutil
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
@@ -18,6 +16,7 @@ from langchain_pinecone import PineconeVectorStore
 from langchain_openai import OpenAIEmbeddings
 
 from backend.models import MODELS, resolve as resolve_model
+from backend.sandbox import run_pattern, sandbox_problem
 from logger import log_warning
 
 load_dotenv()
@@ -58,6 +57,17 @@ vectorstore = PineconeVectorStore(
 # max_retries: the OpenAI client retries 429s and 5xx with exponential backoff, honouring
 # Retry-After, but defaults to 2 attempts. 5 rides out a short rate-limit window (about
 # 15s of waiting) before the request fails.
+#
+# timeout: per attempt. The client's default read timeout is 600s, so one stalled
+# connection could hold a request (and a worker thread) for ten minutes per retry.
+MODEL_TIMEOUT_SEC = 60
+
+# LangGraph's default recursion limit is about 10,000 steps, so a validate-and-fix loop
+# that never converges would keep calling the paid model. One tool round trip is two
+# steps (model, then tools), so 25 allows about 12 model calls, several times what a
+# normal answer uses.
+AGENT_MAX_STEPS = 25
+
 _models: Dict[str, Any] = {}
 _models_lock = threading.Lock()
 
@@ -75,6 +85,7 @@ def get_model(model_id: Optional[str] = None):
                     model_id,
                     model_provider="openai",
                     max_retries=5,
+                    timeout=MODEL_TIMEOUT_SEC,
                     **MODELS[model_id]["kwargs"],
                 )
     return _models[model_id]
@@ -143,31 +154,8 @@ def retrieve_context(query: str):
     return serialized, retrieved_docs
 
 
-# app/backend/ -> app/ -> project root -> sandbox/
-SANDBOX_DIR = Path(__file__).resolve().parent.parent.parent / "sandbox"
-SANDBOX_ENTRY = SANDBOX_DIR / "validate.mjs"
-
-# A query over four cycles is arithmetic; a second is already generous. The
-# ceiling exists for the pattern that loops forever, not for the slow one.
-SANDBOX_TIMEOUT_SEC = 20
-
-# Node's permission model, verified against this sandbox: without these flags
-# evaluated code writes to the filesystem and opens sockets freely, and with
-# them filesystem writes, network and subprocesses are all denied. Read access
-# is granted only to the sandbox directory, which is where its own modules
-# live. See docs/humming.md.
-SANDBOX_FLAGS = ["--permission", f"--allow-fs-read={SANDBOX_DIR}"]
-
-
-def _sandbox_problem() -> Optional[str]:
-    """Why the validator can't run, or None when it can."""
-    if not shutil.which("node"):
-        return "Node.js is not installed"
-    if not SANDBOX_ENTRY.exists() or not (SANDBOX_DIR / "node_modules").exists():
-        return "the sandbox is not installed (run `npm install` in sandbox/)"
-    return None
-
-
+# The runner and its isolation (permission flags, scrubbed env, heap cap) live in
+# backend/sandbox.py; this is only the tool the model sees.
 @tool
 def validate_pattern(code: str) -> str:
     """Run a Strudel pattern and report whether it works.
@@ -182,60 +170,12 @@ def validate_pattern(code: str) -> str:
     Args:
         code: The complete pattern, exactly as you would give it to the user.
     """
-    problem = _sandbox_problem()
-    if problem:
-        return (
-            f"The validator is unavailable: {problem}. "
-            "Answer from the documentation alone and say the pattern is unverified."
-        )
-
-    try:
-        finished = subprocess.run(
-            ["node", *SANDBOX_FLAGS, str(SANDBOX_ENTRY)],
-            input=code,
-            capture_output=True,
-            text=True,
-            timeout=SANDBOX_TIMEOUT_SEC,
-            cwd=SANDBOX_DIR,
-        )
-    except subprocess.TimeoutExpired:
-        return (
-            f"The pattern did not finish within {SANDBOX_TIMEOUT_SEC} seconds. "
-            "Something in it loops forever. Simplify it and try again."
-        )
-
-    try:
-        report = json.loads(finished.stdout)
-    except json.JSONDecodeError:
-        # The sandbox writes JSON on stdout and everything else on stderr, so
-        # this means it died before it could report - a crash, not a bad pattern.
-        detail = (finished.stderr or "").strip().splitlines()
-        return "The validator crashed: " + (detail[-1] if detail else "no output.")
-
-    if not report.get("ok"):
-        return (
-            f"INVALID ({report.get('stage', 'unknown')} stage): {report.get('error')}\n"
-            "Fix the pattern and validate it again."
-        )
-
-    lines = [
-        f"VALID. Over {report['cycles_queried']} cycles it produces "
-        f"{report['events']} events."
-    ]
-    if report.get("sounds"):
-        lines.append(f"Sounds used: {', '.join(report['sounds'])}.")
-    if report.get("distinct_notes"):
-        lines.append(f"Distinct notes: {report['distinct_notes']}.")
-    if report.get("cpm") is not None:
-        lines.append(f"Tempo: {report['cpm']} cycles per minute.")
-    for warning in report.get("warnings", []):
-        lines.append(f"WARNING: {warning} Fix this and validate again.")
-    return " ".join(lines)
+    return run_pattern(code)
 
 
 # Said once, when the server first loads this module (at startup, via the prewarm
 # thread), so a missing sandbox shows in the log instead of only in answers.
-_startup_problem = _sandbox_problem()
+_startup_problem = sandbox_problem()
 if _startup_problem:
     log_warning(
         f"Pattern validator disabled: {_startup_problem}. "
@@ -264,6 +204,7 @@ def run_llm(
         Dictionary containing:
             - answer: The generated answer
             - context: List of retrieved documents
+            - tool_calls: How many times each tool ran, by tool name
     """
     # Create the agent with retrieval tool
     system_prompt = (
@@ -332,8 +273,10 @@ def run_llm(
     messages.append({"role": "user", "content": query})
     
     # Invoke the agent
-    response = agent.invoke(cast(Any, {"messages": messages}))
-    
+    response = agent.invoke(
+        cast(Any, {"messages": messages}), config={"recursion_limit": AGENT_MAX_STEPS}
+    )
+
     # The loop has ended, so the last message is the AI's plain-text answer.
     # Extract the answer from the last AI message
     answer = response["messages"][-1].content
@@ -342,16 +285,21 @@ def run_llm(
     # several ToolMessages if the agent searched more than once.
     # Extract context documents from ToolMessage artifacts
     context_docs = []
+    tool_calls: Dict[str, int] = {}
     for message in response["messages"]:
+        if isinstance(message, ToolMessage):
+            tool_calls[message.name or "unknown"] = tool_calls.get(message.name or "unknown", 0) + 1
         # Check if this is a ToolMessage with artifact
         if isinstance(message, ToolMessage) and hasattr(message, "artifact"):
             # The artifact should contain the list of Document objects
             if isinstance(message.artifact, list):
                 context_docs.extend(message.artifact)
-    
+
     return {
         "answer": answer,
-        "context": context_docs
+        "context": context_docs,
+        # Per-tool counts for the server's request log.
+        "tool_calls": tool_calls,
     }
 
 if __name__ == '__main__':

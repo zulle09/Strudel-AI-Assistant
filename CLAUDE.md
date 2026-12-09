@@ -81,10 +81,12 @@ reasoning behind each is in `docs/architecture.md`; this is the checklist.
 - New blocking endpoints in `server.py` are plain `def`, not `async def`, so FastAPI runs them in a
   worker thread. Reserve `async def` for genuinely async work, or you stall the event loop for every
   other request.
-- **Never drop the sandbox's `SANDBOX_FLAGS`** (`--permission --allow-fs-read=<sandbox>`) — they are
-  a security control against model-written code, not a tidiness preference. Code goes to the sandbox
-  over stdin, never argv. `validate.mjs` must print only its JSON report to stdout; everything else
-  goes to stderr.
+- **Never drop the sandbox's `SANDBOX_FLAGS`** (`backend/sandbox.py`: `--permission
+  --allow-fs-read=<sandbox> --max-old-space-size`) — they are a security control against
+  model-written code, not a tidiness preference. **Never pass the server's environment to the
+  sandbox** (`sandbox_env()` gives it `PATH` only): `--permission` doesn't gate `process.env`, and
+  the API keys are in it. Code goes to the sandbox over stdin, never argv. `validate.mjs` must print
+  only its JSON report to stdout; everything else goes to stderr.
 - Don't delete `sandbox/stubs/kabelsalat-web` — `@strudel/core@1.2.6` fails to import without it.
 - Keep `DEFAULT_SOUND`/`AVAILABLE_SOUNDS` (`melody.py`) in sync with what's actually loaded in the
   browser (`ensureStrudel` in `app.js`) — only dirt-samples and the built-in synths exist there.
