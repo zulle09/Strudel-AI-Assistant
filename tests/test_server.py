@@ -55,7 +55,10 @@ def llm(monkeypatch) -> FakeLLM:
 
 
 @pytest.fixture
-def client(llm) -> TestClient:
+def client(llm, monkeypatch) -> TestClient:
+    # The rate limiter is module state shared by every test; the tests that are
+    # about it install their own.
+    monkeypatch.setattr(server, "_limiter", None)
     # No `with`: that would run the lifespan and start the prewarm thread.
     return TestClient(server.app)
 
@@ -97,6 +100,17 @@ def test_models_lists_the_allowlist(client):
     assert data["default"] == models.DEFAULT_MODEL
     assert [m["id"] for m in data["models"]] == list(models.MODELS)
     assert all({"id", "label", "note"} == set(m) for m in data["models"])
+
+
+def test_strudel_models_restricts_the_list_in_catalogue_order():
+    restricted = models.restrict(models.CATALOGUE, " gpt-5.6-terra, gpt-5.6-luna ")
+    assert list(restricted) == ["gpt-5.6-luna", "gpt-5.6-terra"]
+    assert models.restrict(models.CATALOGUE, "") == models.CATALOGUE
+
+
+def test_strudel_models_rejects_an_unknown_id():
+    with pytest.raises(ValueError, match="gpt-9"):
+        models.restrict(models.CATALOGUE, "gpt-5.6-luna,gpt-9")
 
 
 def test_default_model_is_on_the_list():
@@ -158,6 +172,107 @@ def test_chat_history_keeps_only_user_and_assistant_turns(client, llm):
     ]
 
 
+def test_chat_too_long_a_message_is_400_and_never_reaches_the_model(client, llm):
+    res = post_chat(client, message="x" * (server.MAX_MESSAGE_CHARS + 1))
+    assert res.status_code == 400
+    assert "too long" in res.json()["error"]
+    assert llm.calls == []
+
+
+def test_chat_history_is_trimmed_to_the_most_recent_turns(client, llm):
+    history = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i} " + "y" * 9000}
+        for i in range(30)
+    ]
+    post_chat(client, history=history)
+    sent = llm.calls[0]["history"]
+    assert len(sent) == server.MAX_HISTORY_TURNS
+    assert sent[-1]["content"].startswith("turn 29 ")
+    assert all(len(turn["content"]) <= server.MAX_TURN_CHARS for turn in sent)
+
+
+def test_an_oversized_body_is_413_before_it_is_parsed(client, llm):
+    res = client.post(
+        "/api/chat",
+        content=b"{}",
+        headers={"content-type": "application/json", "content-length": str(10 * 1024 * 1024)},
+    )
+    assert res.status_code == 413
+    assert llm.calls == []
+
+
+# -------------------------------------------------------------- rate limit
+
+
+def test_rate_limit_answers_429_with_retry_after(client, llm, monkeypatch):
+    monkeypatch.setattr(server, "_limiter", server.RateLimiter(2, 60))
+    assert post_chat(client).status_code == 200
+    assert post_chat(client).status_code == 200
+    res = post_chat(client)
+    assert res.status_code == 429
+    assert int(res.headers["retry-after"]) >= 1
+    assert "Too many requests" in res.json()["error"]
+    assert len(llm.calls) == 2
+
+
+def test_rate_limit_does_not_count_rejected_requests(client, llm, monkeypatch):
+    monkeypatch.setattr(server, "_limiter", server.RateLimiter(1, 60))
+    assert post_chat(client, message="  ").status_code == 400
+    assert post_chat(client, model="nope").status_code == 400
+    assert post_chat(client).status_code == 200
+
+
+def test_rate_limit_window_slides():
+    limiter = server.RateLimiter(2, 10)
+    assert limiter.check("a", now=0) == 0
+    assert limiter.check("a", now=1) == 0
+    assert limiter.check("a", now=2) == pytest.approx(8)
+    assert limiter.check("b", now=2) == 0
+    assert limiter.check("a", now=10.5) == 0
+
+
+@pytest.mark.parametrize("spec, expected", [("30/600", (30, 600.0)), ("0", None), ("", None)])
+def test_parse_rate_limit(spec, expected):
+    assert server._parse_rate_limit(spec) == expected
+
+
+def test_parse_rate_limit_rejects_nonsense():
+    with pytest.raises(ValueError):
+        server._parse_rate_limit("0/60")
+
+
+# ------------------------------------------------------- health and headers
+
+
+def test_healthz_is_always_ok(client):
+    assert client.get("/healthz").json() == {"status": "ok"}
+
+
+def test_readyz_is_503_until_core_loads(client, monkeypatch):
+    monkeypatch.setattr(server, "_run_llm", None)
+    monkeypatch.setattr(server, "_load_failed", False)
+    res = client.get("/readyz")
+    assert res.status_code == 503
+    assert res.json()["reason"] == "loading"
+
+    monkeypatch.setattr(server, "_load_failed", True)
+    assert "failed" in client.get("/readyz").json()["reason"]
+    assert "backend.core" not in sys.modules
+
+
+def test_readyz_is_200_once_core_is_loaded(client):
+    data = client.get("/readyz").json()
+    assert data["ready"] is True
+    assert isinstance(data["validator"], bool)
+
+
+def test_responses_carry_security_headers(client):
+    res = client.get("/healthz")
+    assert res.headers["x-content-type-options"] == "nosniff"
+    assert res.headers["x-frame-options"] == "DENY"
+    assert "microphone=(self)" in res.headers["permissions-policy"]
+
+
 def test_chat_response_shape_and_source_dedup(client, llm):
     llm.answer = "`lpf` is a filter."
     llm.context = [FakeDoc("https://a"), FakeDoc("https://b"), FakeDoc("https://a"), FakeDoc("")]
@@ -187,7 +302,9 @@ def test_chat_empty_answer_gets_a_placeholder(client, llm):
         (RuntimeError("Error code: 429 - insufficient_quota"), "out of credits"),
         (RuntimeError("Error code: 429 - Rate limit reached"), "rate limiting"),
         (RuntimeError("pinecone index not found"), "Pinecone"),
-        (RuntimeError("something odd"), "RuntimeError: something odd"),
+        (RuntimeError("Request timed out."), "took too long"),
+        (type("GraphRecursionError", (Exception,), {})("limit 25"), "too many steps"),
+        (RuntimeError("something odd at /srv/app"), "Something went wrong on the server"),
     ],
 )
 def test_chat_failure_is_a_500_with_an_actionable_message(client, llm, error, expected):
@@ -195,7 +312,16 @@ def test_chat_failure_is_a_500_with_an_actionable_message(client, llm, error, ex
     res = post_chat(client)
     assert res.status_code == 500
     assert expected in res.json()["error"]
+    assert "/srv/app" not in res.json()["error"]
     assert "trace" not in res.json()
+
+
+def test_debug_mode_shows_the_raw_error_and_trace(client, llm, monkeypatch):
+    monkeypatch.setattr(server, "DEBUG", True)
+    llm.error = RuntimeError("something odd")
+    data = post_chat(client).json()
+    assert data["error"] == "RuntimeError: something odd"
+    assert "Traceback" in data["trace"]
 
 
 def test_quota_is_not_reported_as_a_rate_limit():
@@ -232,6 +358,22 @@ def test_hum_silence_is_a_422_with_a_readable_message(client, llm):
     res = post_hum(client, buffer.getvalue())
     assert res.status_code == 422
     assert res.json()["error"]
+    assert llm.calls == []
+
+
+def test_hum_long_compressed_audio_is_refused_before_decoding(client, llm):
+    # Ten minutes of FLAC silence is a few tens of KB: well under the byte cap,
+    # but decoded it would be minutes of float32. The header says how long it
+    # is, so it's refused before decoding.
+    import numpy as np
+    import soundfile as sf
+
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(16000 * 600, dtype="float32"), 16000, format="FLAC")
+    assert len(buffer.getvalue()) < 200_000
+    res = post_hum(client, buffer.getvalue())
+    assert res.status_code == 422
+    assert "600 seconds" in res.json()["error"]
     assert llm.calls == []
 
 

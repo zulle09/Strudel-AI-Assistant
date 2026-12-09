@@ -21,11 +21,31 @@ import { readFileSync } from "node:fs";
  * browser?", a banner) and any pattern the agent writes may log too. stdout
  * is this script's result channel, so anything printed into it corrupts the
  * JSON. Everything written while the flag is up is diverted to stderr, where
- * it stays visible for debugging without being parsed. */
+ * it stays visible for debugging without being parsed.
+ *
+ * The server holds all of stderr in memory (capture_output), so a pattern
+ * that logs in a loop until the timeout could fill it. Past a fixed budget the
+ * rest is dropped, after one line saying so. */
 const realWrite = process.stdout.write.bind(process.stdout);
+const realErrWrite = process.stderr.write.bind(process.stderr);
+const STDERR_BUDGET = 64 * 1024;
+let stderrUsed = 0;
+const cappedErrWrite = (chunk, ...rest) => {
+  if (stderrUsed >= STDERR_BUDGET) {
+    const done = rest.find((arg) => typeof arg === "function");
+    if (done) queueMicrotask(done);
+    return true;
+  }
+  stderrUsed += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+  if (stderrUsed >= STDERR_BUDGET) {
+    return realErrWrite(chunk, ...rest) && realErrWrite("\n[validate.mjs] further output dropped\n");
+  }
+  return realErrWrite(chunk, ...rest);
+};
+process.stderr.write = cappedErrWrite;
 let quiet = true;
 process.stdout.write = (chunk, ...rest) => {
-  if (quiet) return process.stderr.write(chunk, ...rest);
+  if (quiet) return cappedErrWrite(chunk, ...rest);
   return realWrite(chunk, ...rest);
 };
 const emit = (payload) => {

@@ -101,7 +101,14 @@
   <p class="composer__hint" id="composerHint">Enter sends &middot; Shift+Enter adds a line</p>
 </form>
 
-<script src="https://unpkg.com/@strudel/web@1.3.0"></script>
+<!-- The resolved file, not the bare package URL (which redirects here), pinned by
+     hash: this script gets the microphone and evaluates code, so a tampered CDN
+     copy must fail to load rather than run. Bumping the version means
+     recomputing the hash:
+     curl -sL <url> | openssl dgst -sha384 -binary | openssl base64 -A -->
+<script src="https://unpkg.com/@strudel/web@1.3.0/dist/index.js"
+  integrity="sha384-Be7toEZy01lox8utUZEOBM2nCd1jVX8R9A3YwfZ7j5kBTv/MKy+LlCbTWqE97W8x"
+  crossorigin="anonymous"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
