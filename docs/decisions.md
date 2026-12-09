@@ -290,5 +290,11 @@ The `gradio-UI` branch (one commit, "gradio ui", 2026-08-26) diverged from the s
 current frontend and was never merged; the custom HTML/CSS/JS frontend was built starting the next
 day and is what shipped. Nothing in either branch's history explains why Gradio was set aside.
 
+The branch no longer exists. It was deleted on GitHub before 2026-12-09 and locally on 2026-12-09,
+and its one commit was never merged, so the Gradio attempt is no longer in the repository's history.
+Until git's garbage collection prunes it (about 30 days by default), the original clone can still
+restore it with `git branch gradio-UI 75fc8b0b0158438c08137c1232704f8ef66e6514`; other clones never
+had it.
+
 Revisit — or delete this entry — if you remember the actual reason. Control over the live-coding UI
 (the transport rail, the pattern editor overlay) is the obvious guess, but it's only a guess.
